@@ -11,7 +11,7 @@ final class Config {
 
     private final SharedPreferences p;
     int ram, cores, colour;
-    boolean portrait, pad;
+    boolean portrait, pad, details;
 
     Config(Context c) {
         p = c.getSharedPreferences("config", Context.MODE_PRIVATE);
@@ -20,10 +20,11 @@ final class Config {
         colour = p.getInt("colour", 0);
         portrait = p.getBoolean("portrait", false);
         pad = p.getBoolean("pad", false);
+        details = p.getBoolean("details", true);
     }
 
     void save() {
-        p.edit().putInt("ram", ram).putInt("cores", cores).putInt("colour", colour).putBoolean("portrait", portrait).putBoolean("pad", pad).apply();
+        p.edit().putInt("ram", ram).putInt("cores", cores).putInt("colour", colour).putBoolean("portrait", portrait).putBoolean("pad", pad).putBoolean("details", details).apply();
     }
 
     /** A saved phone only continues on exactly the same virtual hardware. */

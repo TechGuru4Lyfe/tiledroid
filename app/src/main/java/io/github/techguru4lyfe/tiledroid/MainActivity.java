@@ -45,6 +45,10 @@ public final class MainActivity extends Activity {
     private Engine engine;
     private ScreenView screen;
     private LinearLayout phone, keys;
+    private FrameLayout stageView;
+    private TextView details;
+    private Progress progress;
+    private long tickAt;
     private boolean resumed;
     private Page page;
 
@@ -115,6 +119,8 @@ public final class MainActivity extends Activity {
     private void page(Page p, View v) {
         page = p;
         phone = null;
+        details = null;
+        root.removeCallbacks(tick);
         root.setBackgroundColor(BG);
         root.removeAllViews();
         root.addView(v);
@@ -289,6 +295,15 @@ public final class MainActivity extends Activity {
         new Thread(() -> {
             try {
                 e.start(this);
+                Progress p = new Progress(words(), getResources().getConfiguration().getLocales().get(0).getLanguage().equals("tr"));
+                if (e.resumed && disk.progress.exists()) p.restore(new String(java.nio.file.Files.readAllBytes(disk.progress.toPath()), java.nio.charset.StandardCharsets.UTF_8));
+                progress = p;
+                Thread names = new Thread(() -> {
+                    try { p.setMap(DiskMap.build(disk.base)); }
+                    catch (IOException | RuntimeException | OutOfMemoryError ignored) { }      // then files stay without names
+                }, "names");
+                names.setPriority(Thread.MIN_PRIORITY);
+                names.start();
                 runOnUiThread(() -> { if (engine == e) showPhone(e); });
             } catch (Exception x) { runOnUiThread(() -> { if (engine == e) fail(String.valueOf(x.getMessage())); }); }
         }, "boot").start();
@@ -302,7 +317,14 @@ public final class MainActivity extends Activity {
     private void showPhone(Engine e) {
         screen = new ScreenView(this, e);
         LinearLayout l = new LinearLayout(this);
-        l.addView(screen);
+        stageView = new FrameLayout(this);
+        stageView.addView(screen);
+        TextView d = text("", 11, INK);
+        d.setTypeface(Typeface.MONOSPACE);
+        d.setBackgroundColor(0xb0000000);
+        d.setPadding(dp(10), dp(8), dp(10), dp(8));
+        d.setTextIsSelectable(false);
+        l.addView(stageView);
         keys = new LinearLayout(this);
         keys.setBackgroundColor(Color.BLACK);
         key(R.drawable.i_back, R.string.k_back, Engine.ESC);
@@ -314,7 +336,11 @@ public final class MainActivity extends Activity {
         l.addView(keys);
         page(Page.PHONE, l);
         phone = l;
+        details = d;
+        stageView.addView(d, new FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM));
         arrange();
+        tickAt = 0;
+        tick.run();
         root.setBackgroundColor(Color.BLACK);
         bars(false);
         screen.onDead = () -> fail(e.log());
@@ -326,11 +352,53 @@ public final class MainActivity extends Activity {
     private void arrange() {
         boolean wide = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
         phone.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
-        screen.setLayoutParams(wide ? new LinearLayout.LayoutParams(0, MATCH, 1) : new LinearLayout.LayoutParams(MATCH, 0, 1));
+        stageView.setLayoutParams(wide ? new LinearLayout.LayoutParams(0, MATCH, 1) : new LinearLayout.LayoutParams(MATCH, 0, 1));
         keys.setOrientation(wide ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
         keys.setLayoutParams(wide ? new LinearLayout.LayoutParams(dp(56), MATCH) : new LinearLayout.LayoutParams(MATCH, dp(56)));
         for (int i = 0; i < keys.getChildCount(); i++)
             keys.getChildAt(i).setLayoutParams(wide ? new LinearLayout.LayoutParams(MATCH, 0, 1) : new LinearLayout.LayoutParams(0, MATCH, 1));
+    }
+
+    private String[] words() {
+        String[] w = getResources().getStringArray(R.array.progress);
+        return w.length == Progress.WORDS ? w : java.util.Arrays.copyOf(w, Progress.WORDS);
+    }
+
+    private final Runnable tick = new Runnable() {
+        @Override public void run() {
+            Engine e = engine;
+            if (e == null || details == null || page != Page.PHONE) return;
+            long t = android.os.SystemClock.elapsedRealtime();
+            if (tickAt != 0 && resumed) progress.pass(t - tickAt);
+            tickAt = t;
+            String n = e.news();
+            if (n != null) progress.report(n);
+            showDetails();
+            root.postDelayed(this, 250);
+        }
+    };
+
+    /** The first line, the verdict, stands out. */
+    private CharSequence coloured(String s) {
+        android.text.SpannableString t = new android.text.SpannableString(s);
+        int n = Math.max(0, s.indexOf('\n'));
+        t.setSpan(new android.text.style.StyleSpan(Typeface.BOLD), 0, n, 0);
+        t.setSpan(new android.text.style.RelativeSizeSpan(1.3f), 0, n, 0);
+        return t;
+    }
+
+    /** Under the picture where there is room for it, otherwise over its lower part. Touches go through. */
+    private void showDetails() {
+        details.setVisibility(config.details ? View.VISIBLE : View.GONE);
+        screen.setTop(config.details && stageView.getHeight() > stageView.getWidth());
+        if (!config.details) return;
+        int room = screen.below(), line = Math.max(1, details.getLineHeight()), head = 14 * line + dp(16);
+        boolean under = room > head + 2 * line;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) details.getLayoutParams();
+        int h = under ? room : WRAP, w = under ? MATCH : Math.min(dp(340), stageView.getWidth());
+        if (lp.height != h || lp.width != w) { lp.height = h; lp.width = w; lp.gravity = Gravity.BOTTOM | Gravity.START; details.setLayoutParams(lp); }
+        // long lines wrap, so leave some spare room
+        details.setText(coloured(progress.panel(under ? Math.max(1, (room - head) / line - 3) : 2)));
     }
 
     @Override public void onConfigurationChanged(Configuration c) {
@@ -363,9 +431,19 @@ public final class MainActivity extends Activity {
     }
 
     private void askClose() {
-        dialog().setMessage(R.string.close_ask).setNeutralButton(android.R.string.cancel, null)
-                .setNegativeButton(R.string.close_off, (d, i) -> { if (engine != null) { disk.picture.delete(); leave(); } })
-                .setPositiveButton(R.string.close_save, (d, i) -> save()).show();
+        String[] items = {getString(R.string.close_save), getString(R.string.close_off), getString(config.details ? R.string.details_hide : R.string.details_show), getString(R.string.details_copy)};
+        dialog().setItems(items, (d, i) -> {
+            if (engine == null || page != Page.PHONE) return;
+            if (i == 0) save();
+            else if (i == 1) askOff();
+            else if (i == 2) { config.details = !config.details; config.save(); showDetails(); }
+            else getSystemService(android.content.ClipboardManager.class).setPrimaryClip(android.content.ClipData.newPlainText("tiledroid", progress.all()));
+        }).show();
+    }
+
+    private void askOff() {
+        dialog().setMessage(R.string.off_ask).setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.close_off, (d, i) -> { if (engine != null) { disk.picture.delete(); leave(); } }).show();
     }
 
     private void save() {
@@ -379,6 +457,7 @@ public final class MainActivity extends Activity {
         new Thread(() -> {
             String error = null;
             try {
+                java.nio.file.Files.write(disk.progress.toPath(), progress.store().getBytes(java.nio.charset.StandardCharsets.UTF_8));
                 e.save();
                 if (shot != null) try (FileOutputStream o = new FileOutputStream(disk.picture)) { shot.compress(Bitmap.CompressFormat.PNG, 100, o); }
             } catch (Exception x) { error = String.valueOf(x.getMessage()); }
