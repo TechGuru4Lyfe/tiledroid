@@ -19,7 +19,7 @@ final class Disk {
     interface Progress { void at(long bytes); }
     static final class BadDisk extends IOException { final int text; BadDisk(int t) { super("disk"); text = t; } }
 
-    final File dir, base, overlay, saved, picture;
+    final File dir, base, overlay, saved, picture, progress;
 
     Disk(Context c) { this(new File(c.getFilesDir(), "vm")); }
 
@@ -30,6 +30,7 @@ final class Disk {
         overlay = new File(dir, "changes.qcow2");
         saved = new File(dir, "saved");
         picture = new File(dir, "last.png");
+        progress = new File(dir, "progress.txt");
     }
 
     boolean ready() { return base.exists(); }
@@ -84,6 +85,7 @@ final class Disk {
         overlay.delete();
         saved.delete();
         picture.delete();
+        progress.delete();
     }
 
     boolean hasSaved(Config c) {

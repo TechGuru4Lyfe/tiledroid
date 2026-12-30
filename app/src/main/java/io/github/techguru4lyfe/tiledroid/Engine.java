@@ -39,7 +39,8 @@ final class Engine {
     private ByteBuffer map;
     private int seq = -1, torn;
     private volatile boolean stopped, paused;
-    volatile boolean started;
+    volatile boolean started, resumed;
+    private int textSeq = -1;
 
     Engine(Context c, Config cfg, Disk d) {
         config = cfg;
@@ -61,7 +62,9 @@ final class Engine {
         if (!c.pad) Collections.addAll(a, "-device", "usb-tablet");
         Collections.addAll(a, "-chardev", "socket,id=touch,server=on,wait=off,path=" + ts, "-device", "app-screen,shm=" + shm + ",chardev=touch",
                 "-chardev", "socket,id=ctl,server=on,wait=off,path=" + cs, "-mon", "chardev=ctl,mode=readline",
-                "-drive", "if=none,id=disk,format=qcow2,cache=writeback,discard=unmap,file=" + d.overlay, "-device", "ide-hd,drive=disk,bus=ide.0");
+                "-drive", "if=none,id=disk,format=qcow2,cache=unsafe,discard=unmap,file=" + d.overlay, "-device", "ide-hd,drive=disk,bus=ide.0");
+        // cache=unsafe: do not wait for the storage after every small write. Android still has the data if the
+        // app is closed or killed; only a phone that loses power could lose the last writes. save() syncs.
         if (resume) Collections.addAll(a, "-loadvm", "phone");
         return a;
     }
@@ -76,6 +79,7 @@ final class Engine {
         Files.write(new File(rom, "vgabios-upright.bin").toPath(), upright(Files.readAllBytes(new File(rom, "vgabios-stdvga.bin").toPath()), 720, 1280));
 
         boolean resume = disk.hasSaved(config);
+        resumed = resume;
         disk.prepare(bin + "/libqemuimg.so", resume);
         File shm = new File(disk.dir, "screen"), ts = new File(disk.dir, "t.sock"), cs = new File(disk.dir, "c.sock");
         for (File f : new File[]{shm, ts, cs}) f.delete();
@@ -195,6 +199,23 @@ final class Engine {
         return true;
     }
 
+    /** The engine's newest progress report, or null when there is none since the last call. */
+    String news() {
+        ByteBuffer m = map;
+        if (m == null) return null;
+        int s = m.getInt(1020);
+        if (s == textSeq || (s & 1) != 0) return null;
+        ByteBuffer d = m.duplicate();
+        byte[] b = new byte[3072];
+        d.position(1024);
+        d.get(b);
+        if (m.getInt(1020) != s) return null;
+        textSeq = s;
+        int n = 0;
+        while (n < b.length && b[n] != 0) n++;
+        return new String(b, 0, n, StandardCharsets.ISO_8859_1);
+    }
+
     /* touch packets: kind, button, a (16 bit), b (16 bit), 2 spare bytes; places run from 0 to 0x7fff */
     void down(int x, int y) { packet(1, x, y); }
     void click() { packet(1, 0, 0xffff); }
@@ -240,6 +261,7 @@ final class Engine {
         String r = prompt(1, 600);
         int e = r.indexOf("Error:");
         if (e >= 0) throw new IOException(r.substring(e, Math.max(e, r.indexOf('\n', e))).trim());
+        try (RandomAccessFile f = new RandomAccessFile(disk.overlay, "rw")) { f.getFD().sync(); }
         disk.markSaved(config);
     }
 

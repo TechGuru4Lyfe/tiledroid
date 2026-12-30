@@ -22,7 +22,6 @@
     <string name="saving">Telefon kaydediliyor</string>
     <string name="failed">Başlatılamadı</string>
     <string name="save_failed">Kaydedilemedi</string>
-    <string name="close_ask">Telefon kapatılsın mı?</string>
     <string name="close_save">Kaydet ve kapat</string>
     <string name="close_off">Gücü kes</string>
     <string name="reset_ask">Telefonun içinde yaptığın her şey silinir. Eklediğin disk kalır.</string>
@@ -41,4 +40,22 @@
     <string name="k_search">Ara</string>
     <string name="k_power">Güç</string>
     <string name="k_close">Kapat</string>
+    <string name="off_ask">Kaydetmeden kapatılsın mı? Windows bir dahaki sefere baştan açılır. İçine yazılmış dosyalar kalır.</string>
+    <string name="details_show">Ayrıntıları göster</string>
+    <string name="details_hide">Ayrıntıları gizle</string>
+    <string name="details_copy">Ayrıntıları kopyala</string>
+    <string-array name="progress">
+        <item>"Çalışma     "</item>
+        <item>"Aşama       "</item>
+        <item>"İşlemciler  "</item>
+        <item>Disk oku/yaz</item>
+        <item>"Şu an       "</item>
+        <item>"En uzun     "</item>
+        <item>"Aynı ekran  "</item>
+        <item>Yeniden başladı</item>
+        <item>BIOS</item>
+        <item>Önyükleyici</item>
+        <item>Windows</item>
+        <item>-</item>
+    </string-array>
 </resources>

@@ -23,6 +23,7 @@ final class ScreenView extends View implements Choreographer.FrameCallback {
     private float lastX, lastY, downX, downY;
     private long lastTap;
     Runnable onFirstFrame, onDead;
+    private boolean top;
 
     ScreenView(Context c, Engine e) {
         super(c);
@@ -59,9 +60,19 @@ final class ScreenView extends View implements Choreographer.FrameCallback {
     private void place() {
         if (bitmap == null || getWidth() == 0) return;
         float s = Math.min(getWidth() / (float) bitmap.getWidth(), getHeight() / (float) bitmap.getHeight());
-        int dw = Math.round(bitmap.getWidth() * s), dh = Math.round(bitmap.getHeight() * s), x = (getWidth() - dw) / 2, y = (getHeight() - dh) / 2;
+        int dw = Math.round(bitmap.getWidth() * s), dh = Math.round(bitmap.getHeight() * s), x = (getWidth() - dw) / 2, y = top ? 0 : (getHeight() - dh) / 2;
         dst.set(x, y, x + dw, y + dh);
     }
+
+    /** Moves the picture up, to leave the rest of the height to the details. */
+    void setTop(boolean t) {
+        top = t;
+        place();
+        invalidate();
+    }
+
+    /** Free height below the picture. */
+    int below() { return getHeight() - dst.bottom; }
 
     @Override protected void onSizeChanged(int w, int h, int ow, int oh) { place(); }
 

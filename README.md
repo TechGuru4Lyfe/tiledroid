@@ -7,7 +7,7 @@ The engine, touch, buttons and save/continue were tested on a PC with a free tes
 ## What it is
 Microsoft's own phone emulator uses an x86 disk, not a Lumia image. The app runs that disk in QEMU on a virtual PC. An ARM phone has to translate every instruction, so expect a very slow first start. "Save and close" stores the running phone, so later starts skip it.
 
-- Needs a 64-bit ARM phone with Android 9 or newer and about 6 GB of free space.
+- Needs a 64-bit ARM phone with Android 10 or newer and about 6 GB of free space.
 - No sound, internet, camera or calls inside the guest.
 - The app has its own name, icon and look; nothing in it comes from Microsoft.
 
@@ -18,6 +18,9 @@ Not included: Microsoft's licence applies to it. On a Linux PC:
     python3 get-image.py
 
 This gets the emulator from Microsoft's server and joins its 27 pieces into `flash.vhd`. Copy that file to the phone and pick it in the app. The app never writes to it; all changes go to a separate file, so Reset is instant.
+
+## Details panel
+While Windows runs, a panel shows the stage, which programs run now, which have taken longest, processor and disk load, when each program first appeared, and how long the screen has stayed the same. The menu (⋯) hides it or copies the whole list. Program names are read from the guest's memory by looking for Windows' own process records; if a build stores them differently, the names stay empty and the rest still works. Programs that run for less than a moment can be missed.
 
 ## Settings to try
 - **Screen, 720 × 1280**: changes the virtual video BIOS so that Windows gets an upright screen. Go back if it does not start.
