@@ -39,8 +39,7 @@ final class Engine {
     private ByteBuffer map;
     private int seq = -1, torn;
     private volatile boolean stopped, paused;
-    volatile boolean started, resumed;
-    private int textSeq = -1;
+    volatile boolean started;
 
     Engine(Context c, Config cfg, Disk d) {
         config = cfg;
@@ -62,9 +61,7 @@ final class Engine {
         if (!c.pad) Collections.addAll(a, "-device", "usb-tablet");
         Collections.addAll(a, "-chardev", "socket,id=touch,server=on,wait=off,path=" + ts, "-device", "app-screen,shm=" + shm + ",chardev=touch",
                 "-chardev", "socket,id=ctl,server=on,wait=off,path=" + cs, "-mon", "chardev=ctl,mode=readline",
-                "-drive", "if=none,id=disk,format=qcow2,cache=unsafe,discard=unmap,file=" + d.overlay, "-device", "ide-hd,drive=disk,bus=ide.0");
-        // cache=unsafe: do not wait for the storage after every small write. Android still has the data if the
-        // app is closed or killed; only a phone that loses power could lose the last writes. save() syncs.
+                "-drive", "if=none,id=disk,format=qcow2,cache=writeback,discard=unmap,file=" + d.overlay, "-device", "ide-hd,drive=disk,bus=ide.0");
         if (resume) Collections.addAll(a, "-loadvm", "phone");
         return a;
     }
@@ -79,7 +76,6 @@ final class Engine {
         Files.write(new File(rom, "vgabios-upright.bin").toPath(), upright(Files.readAllBytes(new File(rom, "vgabios-stdvga.bin").toPath()), 720, 1280));
 
         boolean resume = disk.hasSaved(config);
-        resumed = resume;
         disk.prepare(bin + "/libqemuimg.so", resume);
         File shm = new File(disk.dir, "screen"), ts = new File(disk.dir, "t.sock"), cs = new File(disk.dir, "c.sock");
         for (File f : new File[]{shm, ts, cs}) f.delete();
@@ -156,23 +152,12 @@ final class Engine {
         }
     }
 
-    /** Why the engine ended, and the last of its own messages, for error dialogs. */
+    /** The end of the engine's own messages, for error dialogs. */
     String log() {
-        String s = "";
         try {
-            s = new String(Files.readAllBytes(new File(disk.dir, "engine.log").toPath()), StandardCharsets.UTF_8)
-                    .replaceAll("(?m)^.*'-mon' is deprecated.*$", "").trim();
-        } catch (IOException ignored) { }
-        return (ending() + "\n" + s.substring(Math.max(0, s.length() - 400))).trim();
-    }
-
-    private String ending() {
-        try {
-            if (process == null || !process.waitFor(2, TimeUnit.SECONDS)) return "";
-            int c = process.exitValue();
-            // Android reports a process killed by a signal as 128 + its number
-            return c == 0 ? "The phone switched itself off." : c > 128 ? "The engine crashed (signal " + (c - 128) + ")." : "The engine stopped (code " + c + ").";
-        } catch (InterruptedException e) { return ""; }
+            String s = new String(Files.readAllBytes(new File(disk.dir, "engine.log").toPath()), StandardCharsets.UTF_8).trim();
+            return s.isEmpty() ? "engine stopped" : s.substring(Math.max(0, s.length() - 400));
+        } catch (IOException e) { return "engine stopped"; }
     }
 
     boolean alive() { return process != null && process.isAlive(); }
@@ -197,23 +182,6 @@ final class Engine {
         torn = 0;
         seq = s;
         return true;
-    }
-
-    /** The engine's newest progress report, or null when there is none since the last call. */
-    String news() {
-        ByteBuffer m = map;
-        if (m == null) return null;
-        int s = m.getInt(1020);
-        if (s == textSeq || (s & 1) != 0) return null;
-        ByteBuffer d = m.duplicate();
-        byte[] b = new byte[3072];
-        d.position(1024);
-        d.get(b);
-        if (m.getInt(1020) != s) return null;
-        textSeq = s;
-        int n = 0;
-        while (n < b.length && b[n] != 0) n++;
-        return new String(b, 0, n, StandardCharsets.ISO_8859_1);
     }
 
     /* touch packets: kind, button, a (16 bit), b (16 bit), 2 spare bytes; places run from 0 to 0x7fff */
@@ -261,7 +229,6 @@ final class Engine {
         String r = prompt(1, 600);
         int e = r.indexOf("Error:");
         if (e >= 0) throw new IOException(r.substring(e, Math.max(e, r.indexOf('\n', e))).trim());
-        try (RandomAccessFile f = new RandomAccessFile(disk.overlay, "rw")) { f.getFD().sync(); }
         disk.markSaved(config);
     }
 
