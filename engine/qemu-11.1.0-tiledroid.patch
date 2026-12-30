@@ -25,6 +25,33 @@ index 07e8ae0..bbf9fb5 100644
      qemu_co_mutex_init(&s->lock);
      qemu_opts_del(opts);
  
+diff --git a/include/qemu/osdep.h b/include/qemu/osdep.h
+index 1ec5b42..45352a4 100644
+--- a/include/qemu/osdep.h
++++ b/include/qemu/osdep.h
+@@ -130,6 +130,22 @@ QEMU_EXTERN_C int daemon(int, int);
+ /* setjmp must be declared before system/os-win32.h
+  * because it is redefined there. */
+ #include <setjmp.h>
++
++#if defined(__ANDROID__) && defined(__aarch64__)
++/* see util/android-jump.c */
++#ifdef __cplusplus
++extern "C" {
++#endif
++int qemu_android_setjmp(sigjmp_buf env) __attribute__((returns_twice));
++void qemu_android_longjmp(sigjmp_buf env, int val) __attribute__((noreturn));
++#ifdef __cplusplus
++}
++#endif
++#undef sigsetjmp
++#undef siglongjmp
++#define sigsetjmp(env, savemask) qemu_android_setjmp(env)
++#define siglongjmp(env, val) qemu_android_longjmp(env, val)
++#endif
+ #include <signal.h>
+ 
+ /*
 diff --git a/ui/app-screen.c b/ui/app-screen.c
 new file mode 100644
 index 0000000..7e6cac7
@@ -292,6 +319,83 @@ index d345f6c..2a5616a 100644
  libui_sources = files(
      'clipboard.c',
      'console.c',
+diff --git a/util/android-jump.c b/util/android-jump.c
+new file mode 100644
+index 0000000..f64f5ad
+--- /dev/null
++++ b/util/android-jump.c
+@@ -0,0 +1,62 @@
++/*
++ * setjmp/longjmp for Android on arm64.
++ *
++ * Recent versions of Android's C library sign the return address kept in a
++ * jmp_buf and check it on the way back. QEMU's coroutines jump between stacks,
++ * which fails that check: the process is killed with SIGILL inside _longjmp.
++ * These two keep just what the calling convention asks for. x18 belongs to
++ * the thread (shadow call stack), so it is left alone. The signal mask is not
++ * saved; only memory preallocation, which is not used here, asks for that.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++
++#if defined(__ANDROID__) && defined(__aarch64__)
++QEMU_BUILD_BUG_ON(sizeof(sigjmp_buf) < 22 * 8);
++
++asm(".text\n"
++    ".balign 16\n"
++    ".globl qemu_android_setjmp\n"
++    ".hidden qemu_android_setjmp\n"
++    ".type qemu_android_setjmp, %function\n"
++    "qemu_android_setjmp:\n"
++    "    hint #34\n"                    /* bti c */
++    "    mov x9, sp\n"
++    "    stp x19, x20, [x0, #0]\n"
++    "    stp x21, x22, [x0, #16]\n"
++    "    stp x23, x24, [x0, #32]\n"
++    "    stp x25, x26, [x0, #48]\n"
++    "    stp x27, x28, [x0, #64]\n"
++    "    stp x29, x30, [x0, #80]\n"
++    "    str x9, [x0, #96]\n"
++    "    stp d8, d9, [x0, #104]\n"
++    "    stp d10, d11, [x0, #120]\n"
++    "    stp d12, d13, [x0, #136]\n"
++    "    stp d14, d15, [x0, #152]\n"
++    "    mov w0, #0\n"
++    "    ret\n"
++    ".size qemu_android_setjmp, . - qemu_android_setjmp\n"
++    ".balign 16\n"
++    ".globl qemu_android_longjmp\n"
++    ".hidden qemu_android_longjmp\n"
++    ".type qemu_android_longjmp, %function\n"
++    "qemu_android_longjmp:\n"
++    "    hint #34\n"
++    "    ldp x19, x20, [x0, #0]\n"
++    "    ldp x21, x22, [x0, #16]\n"
++    "    ldp x23, x24, [x0, #32]\n"
++    "    ldp x25, x26, [x0, #48]\n"
++    "    ldp x27, x28, [x0, #64]\n"
++    "    ldp x29, x30, [x0, #80]\n"
++    "    ldr x9, [x0, #96]\n"
++    "    ldp d8, d9, [x0, #104]\n"
++    "    ldp d10, d11, [x0, #120]\n"
++    "    ldp d12, d13, [x0, #136]\n"
++    "    ldp d14, d15, [x0, #152]\n"
++    "    mov sp, x9\n"
++    "    cmp w1, #0\n"
++    "    csinc w0, w1, wzr, ne\n"       /* 0 becomes 1 */
++    "    ret\n"
++    ".size qemu_android_longjmp, . - qemu_android_longjmp\n");
++#endif
+diff --git a/util/meson.build b/util/meson.build
+index fa174c0..809b2f0 100644
+--- a/util/meson.build
++++ b/util/meson.build
+@@ -1,3 +1,4 @@
++util_ss.add(files('android-jump.c'))
+ util_ss.add(files('osdep.c', 'cutils.c', 'unicode.c', 'qemu-timer-common.c'))
+ util_ss.add(files('thread-context.c'), numa)
+ if host_os != 'windows'
 diff --git a/util/oslib-posix.c b/util/oslib-posix.c
 index dc001da..a6a84a7 100644
 --- a/util/oslib-posix.c

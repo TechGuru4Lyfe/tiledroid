@@ -152,12 +152,23 @@ final class Engine {
         }
     }
 
-    /** The end of the engine's own messages, for error dialogs. */
+    /** Why the engine ended, and the last of its own messages, for error dialogs. */
     String log() {
+        String s = "";
         try {
-            String s = new String(Files.readAllBytes(new File(disk.dir, "engine.log").toPath()), StandardCharsets.UTF_8).trim();
-            return s.isEmpty() ? "engine stopped" : s.substring(Math.max(0, s.length() - 400));
-        } catch (IOException e) { return "engine stopped"; }
+            s = new String(Files.readAllBytes(new File(disk.dir, "engine.log").toPath()), StandardCharsets.UTF_8)
+                    .replaceAll("(?m)^.*'-mon' is deprecated.*$", "").trim();
+        } catch (IOException ignored) { }
+        return (ending() + "\n" + s.substring(Math.max(0, s.length() - 400))).trim();
+    }
+
+    private String ending() {
+        try {
+            if (process == null || !process.waitFor(2, TimeUnit.SECONDS)) return "";
+            int c = process.exitValue();
+            // Android reports a process killed by a signal as 128 + its number
+            return c == 0 ? "The phone switched itself off." : c > 128 ? "The engine crashed (signal " + (c - 128) + ")." : "The engine stopped (code " + c + ").";
+        } catch (InterruptedException e) { return ""; }
     }
 
     boolean alive() { return process != null && process.isAlive(); }

@@ -2,7 +2,7 @@
 
 **Early test version.** Windows 10 Mobile (build 15063) in an ordinary Android app. No root, no flashing.
 
-The engine, touch, buttons and save/continue were tested on a PC with a free test system. **Windows 10 Mobile itself has not been tried in this app yet.** [Another project](https://github.com/Hy1Liv/UTM) reached the Start screen of the older build 14393 with similar QEMU hardware on a PC.
+The engine, touch, buttons and save/continue were tested on a PC with a free test system. **How far Windows 10 Mobile gets inside this app is not known yet.** On a Pixel 10 Pro, its kernel started and ran for 11 minutes in Debian's QEMU with nearly the same settings, but the screen stopped changing after 14 seconds. [Another project](https://github.com/Hy1Liv/UTM) reached the Start screen of the older build 14393 with similar QEMU hardware on a PC.
 
 ## What it is
 Microsoft's own phone emulator uses an x86 disk, not a Lumia image. The app runs that disk in QEMU on a virtual PC. An ARM phone has to translate every instruction, so expect a very slow first start. "Save and close" stores the running phone, so later starts skip it.
