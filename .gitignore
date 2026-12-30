@@ -1,0 +1,16 @@
+.gradle/
+build/
+local.properties
+*.p12
+*.jks
+*.apk
+*.img
+app/src/main/jniLibs/
+engine/work/
+app/src/main/assets/rom/
+*.vhd
+*.qcow2
+emulator-files/
+*.part
+*.msi
+*.cab

@@ -1,0 +1,315 @@
+diff --git a/block/vpc.c b/block/vpc.c
+index 07e8ae0..bbf9fb5 100644
+--- a/block/vpc.c
++++ b/block/vpc.c
+@@ -452,7 +452,13 @@ static int vpc_open(BlockDriverState *bs, QDict *options, int flags,
+ #endif
+     }
+ 
+-    /* Disable migration when VHD images are used */
++    /*
++     * Disable migration when VHD images are written to. A read-only one (the
++     * base of an overlay) holds no state that a snapshot could miss.
++     */
++    if (bdrv_is_read_only(bs)) {
++        goto done;
++    }
+     error_setg(&s->migration_blocker, "The vpc format used by node '%s' "
+                "does not support live migration",
+                bdrv_get_device_or_node_name(bs));
+@@ -462,6 +468,7 @@ static int vpc_open(BlockDriverState *bs, QDict *options, int flags,
+         goto fail;
+     }
+ 
++done:
+     qemu_co_mutex_init(&s->lock);
+     qemu_opts_del(opts);
+ 
+diff --git a/ui/app-screen.c b/ui/app-screen.c
+new file mode 100644
+index 0000000..7e6cac7
+--- /dev/null
++++ b/ui/app-screen.c
+@@ -0,0 +1,248 @@
++/*
++ * app-screen: hands the guest's picture to another process through a shared
++ * file and takes fingers and keys back over a character device.
++ *
++ *   -chardev socket,id=t,... -device app-screen,shm=/path,chardev=t
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/atomic.h"
++#include "qemu/bswap.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "chardev/char-fe.h"
++#include "ui/console.h"
++#include "ui/input.h"
++#include "ui/surface.h"
++#include <sys/mman.h>
++
++#define TYPE_APP_SCREEN "app-screen"
++OBJECT_DECLARE_SIMPLE_TYPE(AppScreen, APP_SCREEN)
++
++#define MAX_PIXELS (2048 * 2048)
++
++struct ShmHdr {
++    uint32_t magic, width, height, bpp;
++    uint32_t seq;                       /* odd while a frame is written */
++    uint32_t pad[1019];
++    uint32_t pixels[];                  /* R, G, B, 0xff in memory */
++};
++
++struct AppScreen {
++    DeviceState parent;
++    char *shm;
++    CharFrontend chr;
++    struct ShmHdr *map;
++    DisplayChangeListener dcl;
++    DisplaySurface *ds;
++    uint8_t pkt[8];
++    int pktlen;
++};
++
++/* ------------------------------------------------------------ picture */
++static void copy_rect(AppScreen *s, int x, int y, int w, int h)
++{
++    int sw = surface_width(s->ds), sh = surface_height(s->ds);
++    int stride = surface_stride(s->ds);
++
++    x = MAX(x, 0);
++    y = MAX(y, 0);
++    w = MIN(w, sw - x);
++    h = MIN(h, sh - y);
++    for (int j = y; j < y + h; j++) {
++        const uint32_t *p = (uint32_t *)((uint8_t *)surface_data(s->ds) +
++                                         (size_t)j * stride) + x;
++        uint32_t *q = s->map->pixels + (size_t)j * sw + x;
++        for (int i = 0; i < w; i++) {
++            uint32_t v = p[i];
++            q[i] = 0xff000000 | (v & 0xff00) | (v >> 16 & 0xff) | (v & 0xff) << 16;
++        }
++    }
++}
++
++static void begin(AppScreen *s)
++{
++    qatomic_set(&s->map->seq, s->map->seq + 1);
++    smp_mb();
++}
++
++static void end(AppScreen *s)
++{
++    qatomic_store_release(&s->map->seq, s->map->seq + 1);
++}
++
++static void scr_update(DisplayChangeListener *dcl, int x, int y, int w, int h)
++{
++    AppScreen *s = container_of(dcl, AppScreen, dcl);
++
++    if (s->ds) {
++        begin(s);
++        copy_rect(s, x, y, w, h);
++        end(s);
++    }
++}
++
++static void scr_switch(DisplayChangeListener *dcl, DisplaySurface *ds)
++{
++    AppScreen *s = container_of(dcl, AppScreen, dcl);
++    int w = ds ? surface_width(ds) : 0, h = ds ? surface_height(ds) : 0;
++
++    s->ds = NULL;
++    if (!w || !h || (int64_t)w * h > MAX_PIXELS ||
++        surface_bits_per_pixel(ds) != 32) {
++        return;
++    }
++    s->ds = ds;
++    begin(s);
++    s->map->width = w;
++    s->map->height = h;
++    copy_rect(s, 0, 0, w, h);
++    end(s);
++}
++
++static bool scr_format(DisplayChangeListener *dcl, pixman_format_code_t f)
++{
++    return f == PIXMAN_x8r8g8b8 || f == PIXMAN_a8r8g8b8;
++}
++
++static void scr_refresh(DisplayChangeListener *dcl)
++{
++    qemu_console_hw_update(dcl->con);
++}
++
++static const DisplayChangeListenerOps scr_ops = {
++    .dpy_name = "app-screen",
++    .dpy_refresh = scr_refresh,
++    .dpy_gfx_update = scr_update,
++    .dpy_gfx_switch = scr_switch,
++    .dpy_gfx_check_format = scr_format,
++};
++
++/* -------------------------------------------------------------- input */
++/* packets of 8 bytes: kind, button, a (le16), b (le16), 2 spare */
++enum { PKT_DOWN = 1, PKT_MOVE, PKT_UP, PKT_KEY, PKT_REL };
++
++static void packet(AppScreen *s)
++{
++    int a = lduw_le_p(s->pkt + 2), b = lduw_le_p(s->pkt + 4);
++    InputButton btn = s->pkt[1] == 1 ? INPUT_BUTTON_RIGHT : INPUT_BUTTON_LEFT;
++
++    switch (s->pkt[0]) {
++    case PKT_DOWN:
++    case PKT_MOVE:
++        /* the place goes first, so a press never lands on the previous one */
++        if (b != 0xffff) {
++            qemu_input_queue_abs(s->dcl.con, INPUT_AXIS_X, a, 0, 0x7fff);
++            qemu_input_queue_abs(s->dcl.con, INPUT_AXIS_Y, b, 0, 0x7fff);
++            qemu_input_event_sync();
++        }
++        if (s->pkt[0] == PKT_DOWN) {
++            qemu_input_queue_btn(s->dcl.con, btn, true);
++            qemu_input_event_sync();
++        }
++        break;
++    case PKT_UP:
++        qemu_input_queue_btn(s->dcl.con, btn, false);
++        qemu_input_event_sync();
++        break;
++    case PKT_KEY:
++        if (a > 0 && a < 0x2ff) {
++            qemu_input_event_send_key_linux(s->dcl.con, a, b);
++        }
++        break;
++    case PKT_REL:
++        qemu_input_queue_rel(s->dcl.con, INPUT_AXIS_X, (int16_t)a);
++        qemu_input_queue_rel(s->dcl.con, INPUT_AXIS_Y, (int16_t)b);
++        qemu_input_event_sync();
++        break;
++    }
++}
++
++static int can_receive(void *opaque)
++{
++    return 64;
++}
++
++static void receive(void *opaque, const uint8_t *buf, int size)
++{
++    AppScreen *s = opaque;
++
++    while (size--) {
++        s->pkt[s->pktlen++] = *buf++;
++        if (s->pktlen == 8) {
++            s->pktlen = 0;
++            packet(s);
++        }
++    }
++}
++
++/* ------------------------------------------------------------- device */
++static void scr_realize(DeviceState *dev, Error **errp)
++{
++    AppScreen *s = APP_SCREEN(dev);
++    size_t len = sizeof(struct ShmHdr) + MAX_PIXELS * 4;
++    int fd;
++
++    if (!s->shm) {
++        error_setg(errp, "app-screen needs shm=");
++        return;
++    }
++    fd = open(s->shm, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
++    if (fd < 0 || ftruncate(fd, len) < 0) {
++        error_setg_errno(errp, errno, "cannot open %s", s->shm);
++        if (fd >= 0) {
++            close(fd);
++        }
++        return;
++    }
++    s->map = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    close(fd);
++    if (s->map == MAP_FAILED) {
++        error_setg_errno(errp, errno, "cannot map %s", s->shm);
++        return;
++    }
++    s->map->bpp = 4;
++    s->map->seq = 0;
++    s->dcl.ops = &scr_ops;
++    s->dcl.con = qemu_console_lookup_default();
++    if (!s->dcl.con) {
++        error_setg(errp, "app-screen: no display device before it");
++        return;
++    }
++    qemu_console_register_listener(s->dcl.con, &s->dcl, &scr_ops);
++    qatomic_store_release(&s->map->magic, 0x31425846);
++    qemu_chr_fe_set_handlers(&s->chr, can_receive, receive, NULL, NULL, s,
++                             NULL, true);
++}
++
++static const Property scr_props[] = {
++    DEFINE_PROP_STRING("shm", AppScreen, shm),
++    DEFINE_PROP_CHR("chardev", AppScreen, chr),
++};
++
++static void scr_class_init(ObjectClass *k, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(k);
++
++    dc->realize = scr_realize;
++    dc->desc = "Guest picture and input for an app";
++    dc->hotpluggable = false;
++    device_class_set_props(dc, scr_props);
++    set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
++}
++
++static const TypeInfo scr_type = {
++    .name = TYPE_APP_SCREEN,
++    .parent = TYPE_DEVICE,
++    .instance_size = sizeof(AppScreen),
++    .class_init = scr_class_init,
++};
++
++static void scr_register(void)
++{
++    type_register_static(&scr_type);
++}
++type_init(scr_register)
+diff --git a/ui/meson.build b/ui/meson.build
+index d345f6c..2a5616a 100644
+--- a/ui/meson.build
++++ b/ui/meson.build
+@@ -32,6 +32,8 @@ if have_system or xkbcommon.found()
+   endforeach
+ endif
+ 
++system_ss.add(files('app-screen.c'))
++
+ libui_sources = files(
+     'clipboard.c',
+     'console.c',
+diff --git a/util/oslib-posix.c b/util/oslib-posix.c
+index dc001da..a6a84a7 100644
+--- a/util/oslib-posix.c
++++ b/util/oslib-posix.c
+@@ -984,6 +984,10 @@ void qemu_close_all_open_fd(const int *skip, unsigned int nskip)
+ 
+ int qemu_shm_alloc(size_t size, Error **errp)
+ {
++#ifdef __ANDROID__
++    error_setg(errp, "POSIX shared memory is not available on Android");
++    return -1;
++#else
+     g_autoptr(GString) shm_name = g_string_new(NULL);
+     int fd, oflag, cur_sequence;
+     static int sequence;
+@@ -1032,4 +1036,5 @@ int qemu_shm_alloc(size_t size, Error **errp)
+     }
+ 
+     return fd;
++#endif
+ }

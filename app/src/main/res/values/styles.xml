@@ -1,0 +1,10 @@
+<resources>
+    <style name="App" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/bg</item>
+        <item name="android:colorAccent">#8FC0F5</item>
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:dialogCornerRadius">0dp</item>
+    </style>
+    <color name="bg">#0B0C0E</color>
+    <color name="ic_bg">#16202B</color>
+</resources>
