@@ -437,8 +437,13 @@ public final class MainActivity extends Activity {
             if (i == 0) save();
             else if (i == 1) askOff();
             else if (i == 2) { config.details = !config.details; config.save(); showDetails(); }
-            else getSystemService(android.content.ClipboardManager.class).setPrimaryClip(android.content.ClipData.newPlainText("tiledroid", progress.all()));
+            else getSystemService(android.content.ClipboardManager.class).setPrimaryClip(android.content.ClipData.newPlainText("tiledroid", version() + progress.all() + disk.hotText()));
         }).show();
+    }
+
+    private String version() {
+        try { return "tiledroid " + getPackageManager().getPackageInfo(getPackageName(), 0).versionName + "\n"; }
+        catch (android.content.pm.PackageManager.NameNotFoundException e) { return ""; }
     }
 
     private void askOff() {

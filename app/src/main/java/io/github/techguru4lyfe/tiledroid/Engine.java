@@ -83,6 +83,7 @@ final class Engine {
         disk.prepare(bin + "/libqemuimg.so", resume);
         File shm = new File(disk.dir, "screen"), ts = new File(disk.dir, "t.sock"), cs = new File(disk.dir, "c.sock");
         for (File f : new File[]{shm, ts, cs}) f.delete();
+        disk.keepHot();
         ProcessBuilder b = new ProcessBuilder(arguments(bin, rom, disk, config, shm, ts, cs, resume)).redirectErrorStream(true).redirectOutput(new File(disk.dir, "engine.log"));
         b.environment().put("TMPDIR", tmp);
         process = b.start();

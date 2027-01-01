@@ -391,13 +391,15 @@ index 1fe342d..a0dd7c9 100644
  void tcg_gen_plugin_cb(unsigned from);
  void tcg_gen_plugin_mem_cb(TCGv_i64 addr, unsigned meminfo);
 diff --git a/target/i386/helper.h b/target/i386/helper.h
-index 3f67098..4a49e83 100644
+index 3f67098..2f71413 100644
 --- a/target/i386/helper.h
 +++ b/target/i386/helper.h
-@@ -68,6 +68,7 @@ DEF_HELPER_1(rsm, void, env)
+@@ -68,6 +68,9 @@ DEF_HELPER_1(rsm, void, env)
  DEF_HELPER_2(into, void, env, int)
  DEF_HELPER_FLAGS_1(single_step, TCG_CALL_NO_WG, noreturn, env)
  DEF_HELPER_1(rechecking_single_step, void, env)
++DEF_HELPER_3(native_movs, i32, env, i32, i32)
++DEF_HELPER_2(native_stos, i32, env, i32)
 +DEF_HELPER_FLAGS_1(x86_lookup_tb_ptr, TCG_CALL_NO_WG_SE, cptr, env)
  DEF_HELPER_1(cpuid, void, env)
  DEF_HELPER_FLAGS_1(rdpid, TCG_CALL_NO_WG, tl, env)
@@ -722,22 +724,325 @@ index 0000000..c065eb0
 +    return HELPER(lookup_tb_ptr)(env);
 +}
 diff --git a/target/i386/tcg/meson.build b/target/i386/tcg/meson.build
-index c57e661..0c867ad 100644
+index c57e661..20828c3 100644
 --- a/target/i386/tcg/meson.build
 +++ b/target/i386/tcg/meson.build
-@@ -10,6 +10,7 @@ i386_ss.add(when: 'CONFIG_TCG', if_true: files(
+@@ -10,6 +10,8 @@ i386_ss.add(when: 'CONFIG_TCG', if_true: files(
    'mpx_helper.c',
    'seg_helper.c',
    'tcg-cpu.c',
 +  'lookup.c',
++  'native.c',
    'translate.c'), if_false: files('tcg-stub.c'))
  
  subdir('system')
+diff --git a/target/i386/tcg/native.c b/target/i386/tcg/native.c
+new file mode 100644
+index 0000000..bd6e217
+--- /dev/null
++++ b/target/i386/tcg/native.c
+@@ -0,0 +1,230 @@
++/*
++ * Repeated string instructions done by the phone's processor itself.
++ *
++ * REP MOVS and REP STOS are how 32-bit Windows copies and clears memory. The
++ * translated form handles one element per turn, with an address lookup and
++ * barriers each time. Here whole pages are copied with the host's widest
++ * loads and stores. Everything out of the ordinary (device memory, missing or
++ * read-only pages, watchpoints) is left to the translated loop, so faults
++ * look exactly as before: ESI, EDI and ECX are up to date at each step.
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++#include "qemu/osdep.h"
++#include "cpu.h"
++#include "exec/helper-proto.h"
++#include "exec/target_page.h"
++#include "accel/tcg/cpu-ldst.h"
++#include "accel/tcg/probe.h"
++#include "native.h"
++
++typedef uint8_t V16 __attribute__((vector_size(16), aligned(1)));
++/* keeps the compiler from turning the loops into memcpy(), which may write
++   a byte twice; another processor could notice that */
++#define KEEP_LOOP() asm volatile("" : : : "memory")
++
++/* Upwards; right if to <= from, or to is at least 64 above, as a pattern. */
++static void copy_up(uint8_t *to, const uint8_t *from, size_t n)
++{
++    for (; n >= 64; n -= 64, to += 64, from += 64) {
++        V16 a = *(V16 *)from, b = *(V16 *)(from + 16);
++        V16 c = *(V16 *)(from + 32), d = *(V16 *)(from + 48);
++        *(V16 *)to = a;
++        *(V16 *)(to + 16) = b;
++        *(V16 *)(to + 32) = c;
++        *(V16 *)(to + 48) = d;
++        KEEP_LOOP();
++    }
++    for (; n >= 4; n -= 4, to += 4, from += 4) {
++        stl_he_p(to, ldl_he_p(from));
++        KEEP_LOOP();
++    }
++    for (; n; n--) {
++        *to++ = *from++;
++        KEEP_LOOP();
++    }
++}
++
++/* Downwards, given the lowest addresses; the mirror image of the above. */
++static void copy_down(uint8_t *to, const uint8_t *from, size_t n)
++{
++    for (; n >= 64; n -= 64) {
++        const uint8_t *f = from + n - 64;
++        uint8_t *t = to + n - 64;
++        V16 a = *(V16 *)f, b = *(V16 *)(f + 16);
++        V16 c = *(V16 *)(f + 32), d = *(V16 *)(f + 48);
++        *(V16 *)(t + 48) = d;
++        *(V16 *)(t + 32) = c;
++        *(V16 *)(t + 16) = b;
++        *(V16 *)t = a;
++        KEEP_LOOP();
++    }
++    for (; n >= 4; n -= 4) {
++        stl_he_p(to + n - 4, ldl_he_p(from + n - 4));
++        KEEP_LOOP();
++    }
++    for (; n; n--) {
++        to[n - 1] = from[n - 1];
++        KEEP_LOOP();
++    }
++}
++
++static void fill(uint8_t *to, uint32_t v, size_t n)
++{
++    typedef uint32_t V4 __attribute__((vector_size(16)));
++    V16 x = (V16)(V4){ v, v, v, v };
++
++    for (; n >= 64; n -= 64, to += 64) {
++        *(V16 *)to = x;
++        *(V16 *)(to + 16) = x;
++        *(V16 *)(to + 32) = x;
++        *(V16 *)(to + 48) = x;
++        KEEP_LOOP();
++    }
++    for (; n >= 4; n -= 4, to += 4) {
++        stl_he_p(to, v);
++        KEEP_LOOP();
++    }
++    for (; n; n--, v >>= 8) {
++        *to++ = v;
++        KEEP_LOOP();
++    }
++}
++
++static void one(uint8_t *to, const uint8_t *from, int ot)
++{
++    switch (ot) {
++    case MO_8:
++        *to = *from;
++        break;
++    case MO_16:
++        stw_he_p(to, lduw_he_p(from));
++        break;
++    default:
++        stl_he_p(to, ldl_he_p(from));
++        break;
++    }
++}
++
++/* Elements that fit in the page of at, going up or down; 0 if one does not. */
++static uint32_t room(uint32_t at, int ot, bool down)
++{
++    uint32_t in = at & ~TARGET_PAGE_MASK, size = 1 << ot;
++
++    if (in + size > TARGET_PAGE_SIZE) {
++        return 0;
++    }
++    return down ? (in >> ot) + 1 : (TARGET_PAGE_SIZE - in) >> ot;
++}
++
++static uint8_t *host(CPUX86State *env, uint32_t at, uint32_t size,
++                     MMUAccessType type, int mmu_idx, uintptr_t ra)
++{
++    void *p;
++    return probe_access_flags(env, at, size, type, mmu_idx, true, &p, ra)
++           ? NULL : p;
++}
++
++static void element(CPUX86State *env, uint32_t to, uint32_t from, uint32_t v,
++                    bool load, int ot, int mmu_idx, uintptr_t ra)
++{
++    if (ot == MO_16) {
++        if (load) {
++            v = cpu_lduw_le_mmuidx_ra(env, from, mmu_idx, ra);
++        }
++        cpu_stw_le_mmuidx_ra(env, to, v, mmu_idx, ra);
++    } else {
++        if (load) {
++            v = cpu_ldl_le_mmuidx_ra(env, from, mmu_idx, ra);
++        }
++        cpu_stl_le_mmuidx_ra(env, to, v, mmu_idx, ra);
++    }
++}
++
++static uint32_t string(CPUX86State *env, int ot, int seg, uintptr_t ra)
++{
++    int mmu_idx = cpu_mmu_index(env_cpu(env), false);
++    bool load = seg >= 0, down = env->df < 0;
++    uint32_t v = env->regs[R_EAX], left = NATIVE_MAX >> ot;
++
++    if (ot == MO_8) {
++        v = (v & 0xff) * 0x01010101u;
++    } else if (ot == MO_16) {
++        v = (v & 0xffff) * 0x00010001u;
++    }
++    while (env->regs[R_ECX]) {
++        uint32_t to = env->segs[R_ES].base + env->regs[R_EDI];
++        uint32_t from = load ? env->segs[seg].base + env->regs[R_ESI] : to;
++        uint32_t n = MIN((uint32_t)env->regs[R_ECX], room(to, ot, down));
++        int32_t step;
++
++        if (!left) {
++            return NATIVE_AGAIN;
++        }
++        n = MIN(n, left);
++        if (load) {
++            n = MIN(n, room(from, ot, down));
++        }
++        if (!n) {
++            /* across two pages; faults like any other access */
++            element(env, to, from, v, load, ot, mmu_idx, ra);
++            n = 1;
++        } else {
++            uint32_t size = n << ot, back = down ? size - (1 << ot) : 0;
++            uint8_t *f = NULL, *t;
++
++            if (load) {
++                f = host(env, from - back, size, MMU_DATA_LOAD, mmu_idx, ra);
++                if (!f) {
++                    return NATIVE_NOT;
++                }
++            }
++            /* may leave through ra if this page holds the running code */
++            t = host(env, to - back, size, MMU_DATA_STORE, mmu_idx, ra);
++            if (!t) {
++                return NATIVE_NOT;
++            }
++            smp_wmb();
++            if (!load) {
++                fill(t, v, size);
++            } else if (!down) {
++                if (t <= f || t >= f + MIN(size, 64)) {
++                    copy_up(t, f, size);
++                } else {
++                    for (uint32_t i = 0; i < size; i += 1 << ot) {
++                        one(t + i, f + i, ot);
++                        KEEP_LOOP();
++                    }
++                }
++            } else {
++                if (t >= f || f >= t + MIN(size, 64)) {
++                    copy_down(t, f, size);
++                } else {
++                    for (uint32_t i = size; i; i -= 1 << ot) {
++                        one(t + i - (1 << ot), f + i - (1 << ot), ot);
++                        KEEP_LOOP();
++                    }
++                }
++            }
++            smp_rmb();
++        }
++        step = (int32_t)(n << ot) * (down ? -1 : 1);
++        env->regs[R_EDI] = (uint32_t)(env->regs[R_EDI] + step);
++        if (load) {
++            env->regs[R_ESI] = (uint32_t)(env->regs[R_ESI] + step);
++        }
++        env->regs[R_ECX] -= n;
++        left -= n;
++    }
++    return NATIVE_DONE;
++}
++
++uint32_t HELPER(native_movs)(CPUX86State *env, uint32_t ot, uint32_t seg)
++{
++    return string(env, ot, seg, GETPC());
++}
++
++uint32_t HELPER(native_stos)(CPUX86State *env, uint32_t ot)
++{
++    return string(env, ot, -1, GETPC());
++}
+diff --git a/target/i386/tcg/native.h b/target/i386/tcg/native.h
+new file mode 100644
+index 0000000..54b5379
+--- /dev/null
++++ b/target/i386/tcg/native.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef X86_TCG_NATIVE_H
++#define X86_TCG_NATIVE_H
++
++/* What the helpers did: nothing more to do, go back to the translated loop,
++   or start the instruction again so that interrupts get their turn. */
++enum { NATIVE_NOT, NATIVE_DONE, NATIVE_AGAIN };
++
++#define NATIVE_MAX   (64 * 1024)    /* bytes between two looks at interrupts */
++#define NATIVE_LEAST 20             /* fewer elements are quicker translated */
++
++#endif
 diff --git a/target/i386/tcg/translate.c b/target/i386/tcg/translate.c
-index 2115c5c..b57150a 100644
+index 2115c5c..893e4e3 100644
 --- a/target/i386/tcg/translate.c
 +++ b/target/i386/tcg/translate.c
-@@ -2005,7 +2005,7 @@ gen_eob(DisasContext *s, int mode)
+@@ -32,6 +32,7 @@
+ #include "exec/helper-gen.h"
+ #include "helper-tcg.h"
+ #include "decode-new.h"
++#include "native.h"
+ 
+ #include "exec/log.h"
+ 
+@@ -1317,6 +1318,7 @@ static void do_gen_rep(DisasContext *s, MemOp ot, TCGv dshift,
+     TCGLabel *last = gen_new_label();
+     TCGLabel *loop = gen_new_label();
+     TCGLabel *done = gen_new_label();
++    TCGLabel *again = gen_new_label();
+ 
+     target_ulong cx_mask = MAKE_64BIT_MASK(0, 8 << s->aflag);
+     TCGv cx_next = tcg_temp_new();
+@@ -1354,6 +1356,23 @@ static void do_gen_rep(DisasContext *s, MemOp ot, TCGv dshift,
+     /* Any iteration at all?  */
+     tcg_gen_brcondi_tl(TCG_COND_TSTEQ, cpu_regs[R_ECX], cx_mask, done);
+ 
++    if (can_loop && s->aflag == MO_32 && !CODE64(s) &&
++        (fn == gen_movs || fn == gen_stos)) {
++        TCGLabel *few = gen_new_label();
++        TCGv_i32 how = tcg_temp_new_i32();
++
++        tcg_gen_brcondi_tl(TCG_COND_LTU, cpu_regs[R_ECX], NATIVE_LEAST, few);
++        if (fn == gen_movs) {
++            gen_helper_native_movs(how, tcg_env, tcg_constant_i32(ot),
++                tcg_constant_i32(s->override >= 0 ? s->override : R_DS));
++        } else {
++            gen_helper_native_stos(how, tcg_env, tcg_constant_i32(ot));
++        }
++        tcg_gen_brcondi_i32(TCG_COND_EQ, how, NATIVE_DONE, done);
++        tcg_gen_brcondi_i32(TCG_COND_EQ, how, NATIVE_AGAIN, again);
++        gen_set_label(few);
++    }
++
+     /*
+      * From now on we operate on the value of CX/ECX/RCX that will be written
+      * back, which is stored in cx_next.  There can be no carry, so we can zero
+@@ -1394,6 +1413,7 @@ static void do_gen_rep(DisasContext *s, MemOp ot, TCGv dshift,
+         tcg_gen_brcondi_tl(TCG_COND_TSTEQ, cx_next, cx_mask, last);
+     }
+ 
++    gen_set_label(again);
+     /*
+      * Traps or interrupts set RF_MASK if they happen after any iteration
+      * but the last.  Set it here before giving the main loop a chance to
+@@ -2005,7 +2025,7 @@ gen_eob(DisasContext *s, int mode)
      } else if (mode == DISAS_JUMP &&
                 /* give irqs a chance to happen */
                 !inhibit_reset) {
@@ -907,12 +1212,332 @@ index bbcb510..b2adff6 100644
      tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));
      tcg_temp_free_ptr(ptr);
  }
+diff --git a/ui/app-hot.c b/ui/app-hot.c
+new file mode 100644
+index 0000000..b0a1e96
+--- /dev/null
++++ b/ui/app-hot.c
+@@ -0,0 +1,301 @@
++/*
++ * Where the guest spends its time: which file of Windows, and which place in
++ * it. Each look notes the address a processor is at. The file is found by
++ * walking back to its header in memory, as debuggers do, and the nearest
++ * exported name is given as a hint; the code's first bytes go along, because
++ * the nearest name is often that of a neighbour.
++ *
++ * Runs in the main loop and only reads; the guest does not notice.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "qemu/cutils.h"
++#include "hw/core/cpu.h"
++#include "exec/cpu-common.h"
++#include "cpu.h"
++#include "app-hot.h"
++
++#define PAGE        4096u
++#define FAR_BACK    (24u << 20)         /* larger files are not searched */
++#define SHOWN       60
++
++typedef struct {
++    uint32_t base, size, names, count, space;
++    char name[40];
++} Module;
++
++typedef struct {
++    uint32_t space, at;
++    unsigned seen;
++    char place[120];
++    uint8_t code[32];
++    bool has_code;
++} Hot;
++
++static Module modules[256];
++static int nmodules;
++static GHashTable *hots;
++static unsigned looks;
++
++static bool peek(CPUState *cs, uint32_t at, void *to, uint32_t len)
++{
++    return at >= 0x10000 && at <= 0xffffffffu - len &&
++           cpu_memory_rw_debug(cs, at, to, len, false) == 0;
++}
++
++static uint32_t peek32(CPUState *cs, uint32_t at)
++{
++    uint32_t v;
++    return peek(cs, at, &v, 4) ? le32_to_cpu(v) : 0;
++}
++
++/* A text that may end near a page that is not there. */
++static void peek_text(CPUState *cs, uint32_t at, char *to, int size)
++{
++    int n = 0;
++
++    while (n < size - 1 && peek(cs, at + n, to + n, 1) &&
++           to[n] >= ' ' && to[n] < 127) {
++        n++;
++    }
++    to[n] = 0;
++}
++
++/* Kernel memory is the same for every process, the rest is not. */
++static uint32_t space_of(CPUState *cs, uint32_t at)
++{
++    return at >= 0x80000000u ? 0 : (uint32_t)X86_CPU(cs)->env.cr[3];
++}
++
++/* Is there a file header at this page? Fills in what it says. */
++static bool header(CPUState *cs, uint32_t base, Module *m)
++{
++    uint16_t mz;
++    uint32_t pe, dir, debug, n;
++
++    if (!peek(cs, base, &mz, 2) || le16_to_cpu(mz) != 0x5a4d) {
++        return false;
++    }
++    pe = peek32(cs, base + 0x3c);
++    if (pe < 0x40 || pe > 0x800 || peek32(cs, base + pe) != 0x4550) {
++        return false;
++    }
++    pe += base;
++    memset(m, 0, sizeof(*m));
++    m->base = base;
++    m->size = peek32(cs, pe + 0x50);
++    dir = peek32(cs, pe + 0x78);
++    if (dir && dir < m->size) {
++        m->names = base + dir;
++        m->count = MIN(peek32(cs, m->names + 24), 20000);
++        peek_text(cs, base + peek32(cs, m->names + 12), m->name,
++                  sizeof(m->name));
++    }
++    debug = peek32(cs, pe + 0xa8);
++    n = MIN(peek32(cs, pe + 0xac) / 28, 8);
++    for (uint32_t i = 0; !m->name[0] && debug && i < n; i++) {
++        uint32_t d = base + debug + i * 28, at = base + peek32(cs, d + 20);
++        /* programs without exports still name their symbol file */
++        if (peek32(cs, d + 12) == 2 && peek32(cs, at) == 0x53445352) {
++            char path[200], *s;
++            peek_text(cs, at + 24, path, sizeof(path));
++            s = strrchr(path, '\\');
++            pstrcpy(m->name, sizeof(m->name), s ? s + 1 : path);
++        }
++    }
++    return true;
++}
++
++static Module *module_of(CPUState *cs, uint32_t at)
++{
++    uint32_t space = space_of(cs, at), base = at & -PAGE;
++    Module m;
++
++    for (int i = 0; i < nmodules; i++) {
++        if (at - modules[i].base < modules[i].size &&
++            modules[i].space == space) {
++            return &modules[i];
++        }
++    }
++    for (uint32_t back = 0; back < FAR_BACK && base >= 0x10000;
++         back += PAGE, base -= PAGE) {
++        if (header(cs, base, &m)) {
++            if (at - base >= m.size) {
++                break;
++            }
++            m.space = space;
++            /* the table is large enough in practice; start over if not */
++            nmodules %= ARRAY_SIZE(modules);
++            modules[nmodules] = m;
++            return &modules[nmodules++];
++        }
++    }
++    return NULL;
++}
++
++/* The last exported name at or before the address. */
++static void nearest(CPUState *cs, Module *m, uint32_t rva, char *to, int size)
++{
++    uint32_t funcs, names, ords, best = 0, best_i = 0;
++    g_autofree uint32_t *f = NULL;
++    g_autofree uint16_t *o = NULL;
++    uint32_t nf;
++
++    to[0] = 0;
++    if (!m->count) {
++        return;
++    }
++    nf = MIN(peek32(cs, m->names + 20), 20000);
++    funcs = m->base + peek32(cs, m->names + 28);
++    names = m->base + peek32(cs, m->names + 32);
++    ords = m->base + peek32(cs, m->names + 36);
++    f = g_new0(uint32_t, nf + 1);
++    o = g_new0(uint16_t, m->count + 1);
++    if (!peek(cs, funcs, f, nf * 4) || !peek(cs, ords, o, m->count * 2)) {
++        return;
++    }
++    for (uint32_t i = 0; i < m->count; i++) {
++        uint32_t k = le16_to_cpu(o[i]), a = k < nf ? le32_to_cpu(f[k]) : 0;
++        if (a && a <= rva && a > best) {
++            best = a;
++            best_i = i;
++        }
++    }
++    if (best) {
++        char name[64];
++        peek_text(cs, m->base + peek32(cs, names + best_i * 4), name,
++                  sizeof(name));
++        if (name[0]) {
++            snprintf(to, size, " %s+%x", name, rva - best);
++        }
++    }
++}
++
++void hot_look(CPUState *cs, const char *process)
++{
++    CPUX86State *env = &X86_CPU(cs)->env;
++    uint32_t at = env->segs[R_CS].base + (uint32_t)env->eip;
++    uint64_t key;
++    Hot *h;
++
++    if (!hots) {
++        hots = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free,
++                                     g_free);
++    }
++    looks++;
++    key = (uint64_t)space_of(cs, at) << 32 | at;
++    h = g_hash_table_lookup(hots, &key);
++    if (!h) {
++        Module *m;
++
++        if (g_hash_table_size(hots) >= 20000) {
++            return;
++        }
++        h = g_new0(Hot, 1);
++        h->at = at;
++        m = module_of(cs, at);
++        if (m) {
++            char near[80];
++            nearest(cs, m, at - m->base, near, sizeof(near));
++            snprintf(h->place, sizeof(h->place), "%s+%x%s",
++                     m->name[0] ? m->name : process, at - m->base, near);
++        } else {
++            snprintf(h->place, sizeof(h->place), "%s?%08x", process, at);
++        }
++        h->has_code = peek(cs, at, h->code, sizeof(h->code));
++        g_hash_table_insert(hots, g_memdup2(&key, 8), h);
++    }
++    h->seen++;
++}
++
++/* The same place in another process is the same work. */
++static gint by_place(gconstpointer a, gconstpointer b)
++{
++    return strcmp((*(Hot **)a)->place, (*(Hot **)b)->place);
++}
++
++static gint by_seen(gconstpointer a, gconstpointer b)
++{
++    unsigned x = (*(Hot **)a)->seen, y = (*(Hot **)b)->seen;
++    return x < y ? 1 : x > y ? -1 : by_place(a, b);
++}
++
++void hot_write(const char *path)
++{
++    g_autoptr(GPtrArray) l = g_ptr_array_new_with_free_func(g_free);
++    g_autoptr(GString) t = g_string_new(NULL);
++    g_autoptr(GHashTable) files = NULL;
++    g_autoptr(GPtrArray) fl = g_ptr_array_new_with_free_func(g_free);
++    GHashTableIter it;
++    gpointer v;
++    int n = 0;
++
++    if (!hots || !looks) {
++        return;
++    }
++    g_hash_table_iter_init(&it, hots);
++    while (g_hash_table_iter_next(&it, NULL, &v)) {
++        g_ptr_array_add(l, g_memdup2(v, sizeof(Hot)));
++    }
++    g_ptr_array_sort(l, by_place);
++    for (int i = 0; i < l->len; i++) {
++        Hot *h = l->pdata[i], *k = n ? l->pdata[n - 1] : NULL;
++        if (k && !strcmp(k->place, h->place)) {
++            k->seen += h->seen;
++        } else {
++            l->pdata[i] = l->pdata[n];
++            l->pdata[n++] = h;
++        }
++    }
++    /* whole files first */
++    files = g_hash_table_new(g_str_hash, g_str_equal);
++    for (int i = 0; i < n; i++) {
++        Hot *h = l->pdata[i], *f;
++        char name[120];
++        pstrcpy(name, sizeof(name), h->place);
++        name[strcspn(name, "+?")] = 0;
++        f = g_hash_table_lookup(files, name);
++        if (!f) {
++            f = g_new0(Hot, 1);
++            pstrcpy(f->place, sizeof(f->place), name);
++            g_ptr_array_add(fl, f);
++            g_hash_table_insert(files, f->place, f);
++        }
++        f->seen += h->seen;
++    }
++    g_ptr_array_sort(fl, by_seen);
++    g_string_append_printf(t, "looks %u\n", looks);
++    for (int i = 0; i < MIN(fl->len, 20); i++) {
++        Hot *f = fl->pdata[i];
++        g_string_append_printf(t, "%5.1f%% %s\n", f->seen * 100.0 / looks,
++                               f->place);
++    }
++    g_string_append(t, "\n");
++    /* duplicates were moved behind the first n */
++    for (int i = n; i < l->len; i++) {
++        ((Hot *)l->pdata[i])->seen = 0;
++    }
++    g_ptr_array_sort(l, by_seen);
++    for (int i = 0; i < MIN(n, SHOWN); i++) {
++        Hot *h = l->pdata[i];
++        g_string_append_printf(t, "%5.1f%% %s ", h->seen * 100.0 / looks,
++                               h->place);
++        for (int j = 0; h->has_code && j < sizeof(h->code); j++) {
++            g_string_append_printf(t, "%02x", h->code[j]);
++        }
++        g_string_append(t, "\n");
++    }
++    g_file_set_contents(path, t->str, t->len, NULL);    /* replaces at once */
++}
++
++/* Another start puts the files elsewhere; counting starts over. */
++void hot_reset(void)
++{
++    nmodules = 0;
++    if (hots) {
++        g_hash_table_remove_all(hots);
++    }
++    looks = 0;
++}
+diff --git a/ui/app-hot.h b/ui/app-hot.h
+new file mode 100644
+index 0000000..2231962
+--- /dev/null
++++ b/ui/app-hot.h
+@@ -0,0 +1,7 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef APP_HOT_H
++#define APP_HOT_H
++void hot_look(CPUState *cs, const char *process);
++void hot_write(const char *path);
++void hot_reset(void);
++#endif
 diff --git a/ui/app-screen.c b/ui/app-screen.c
 new file mode 100644
-index 0000000..3040a98
+index 0000000..da94d4a
 --- /dev/null
 +++ b/ui/app-screen.c
-@@ -0,0 +1,517 @@
+@@ -0,0 +1,527 @@
 +/*
 + * app-screen: hands the guest's picture to another process through a shared
 + * file and takes fingers and keys back over a character device.
@@ -943,6 +1568,7 @@ index 0000000..3040a98
 +#include "system/block-backend.h"
 +#include "system/reset.h"
 +#include "cpu.h"
++#include "app-hot.h"
 +#include <sys/mman.h>
 +
 +#define TYPE_APP_SCREEN "app-screen"
@@ -970,7 +1596,7 @@ index 0000000..3040a98
 +    int pktlen;
 +    /* what the guest is doing */
 +    QEMUTimer *look;
-+    int looks, busy[8], resets;
++    int looks, busy[8], resets, reports;
 +    unsigned drawn;                     /* pixels that really changed */
 +    int stage;
 +    uint64_t read_at_reset;
@@ -1340,10 +1966,18 @@ index 0000000..3040a98
 +        if (name[0] && !qatomic_read(&cs->halted)) {
 +            count(s, name);
 +        }
++        if (s->stage == STAGE_KERNEL && !qatomic_read(&cs->halted) &&
++            strcmp(name, "Idle")) {
++            hot_look(cs, name[0] ? name : "?");
++        }
 +        cpus++;
 +    }
 +    if (++s->looks == LOOKS) {
 +        report(s, cpus);
++        if (++s->reports % 15 == 0) {
++            g_autofree char *path = g_strconcat(s->shm, ".hot", NULL);
++            hot_write(path);
++        }
 +    }
 +    timer_mod(s->look, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + LOOK_MS);
 +}
@@ -1356,6 +1990,7 @@ index 0000000..3040a98
 +    s->resets++;
 +    s->read_at_reset = blk ? blk_get_stats(blk)->nr_bytes[BLOCK_ACCT_READ] : 0;
 +    s->process_at = 0;
++    hot_reset();
 +}
 +
 +/* ------------------------------------------------------------- device */
@@ -1431,14 +2066,14 @@ index 0000000..3040a98
 +}
 +type_init(scr_register)
 diff --git a/ui/meson.build b/ui/meson.build
-index d345f6c..f2a029b 100644
+index d345f6c..d9a7096 100644
 --- a/ui/meson.build
 +++ b/ui/meson.build
 @@ -32,6 +32,8 @@ if have_system or xkbcommon.found()
    endforeach
  endif
  
-+specific_ss.add(when: 'TARGET_I386', if_true: files('app-screen.c'))
++specific_ss.add(when: 'TARGET_I386', if_true: files('app-screen.c', 'app-hot.c'))
 +
  libui_sources = files(
      'clipboard.c',

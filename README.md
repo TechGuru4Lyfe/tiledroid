@@ -24,7 +24,11 @@ While Windows runs, a panel says in its first line whether Windows is working, l
 
 - File names come from the file tables of the disk you added. Files that Windows wrote later have no name here.
 - Program names are read from the guest's memory by looking for Windows' own process records. If a build stores them differently, the names stay empty and the rest still works.
+- "Copy details" also lists the places in Windows' files where the processor spent most of its time, with the first bytes of the code found there. It contains no documents, messages or input, but read it before you share it.
 - What happens in between two looks (20 a second) can be missed.
+
+## Native work
+Windows here is x86 and the phone is ARM, so its code cannot run directly the way ARM programs can. What can run directly is work that the engine recognises. So far: copying and filling memory with the processor's repeat instructions (`target/i386/tcg/native.c`). Everything else is translated.
 
 ## Settings to try
 - **Screen, 720 × 1280**: changes the virtual video BIOS so that Windows gets an upright screen. Go back if it does not start.

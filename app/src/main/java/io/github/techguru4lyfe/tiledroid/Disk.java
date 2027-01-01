@@ -19,7 +19,7 @@ final class Disk {
     interface Progress { void at(long bytes); }
     static final class BadDisk extends IOException { final int text; BadDisk(int t) { super("disk"); text = t; } }
 
-    final File dir, base, overlay, saved, picture, progress;
+    final File dir, base, overlay, saved, picture, progress, hot, hotBefore;
 
     Disk(Context c) { this(new File(c.getFilesDir(), "vm")); }
 
@@ -31,6 +31,8 @@ final class Disk {
         saved = new File(dir, "saved");
         picture = new File(dir, "last.png");
         progress = new File(dir, "progress.txt");
+        hot = new File(dir, "screen.hot");
+        hotBefore = new File(dir, "hot-before.txt");
     }
 
     boolean ready() { return base.exists(); }
@@ -86,6 +88,20 @@ final class Disk {
         saved.delete();
         picture.delete();
         progress.delete();
+        hot.delete();
+        hotBefore.delete();
+    }
+
+    /** Called before the engine starts: its next count must not replace the last one. */
+    void keepHot() { if (hot.length() > 0) hot.renameTo(hotBefore); }
+
+    /** Where Windows spent its time, as the engine wrote it; see ui/app-hot.c. */
+    String hotText() {
+        StringBuilder s = new StringBuilder();
+        for (File f : new File[]{hot, hotBefore}) try {
+            if (f.exists()) s.append(f == hot ? "\nhot, this run\n" : "\nhot, run before\n").append(new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8));
+        } catch (IOException ignored) { }
+        return s.toString();
     }
 
     boolean hasSaved(Config c) {
